@@ -1,0 +1,46 @@
+# docker-compose.yml: starts all 3 parts with ONE command.
+# Every ${VAR:-default} means: use the env variable if set, else the default so the app works with zero setup.
+
+services:
+
+  # ---- 1. DATABASE ----
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-theatre}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-theatre_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-theatre}
+    volumes:
+      # Keeps the data when containers restart
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      # Asks Postgres "are you ready?" every 5 seconds
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-theatre} -d ${POSTGRES_DB:-theatre}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---- 2. BACKEND (Go) ----
+  backend:
+    build: ./backend
+    environment:
+      # "db" is the service name above; Docker makes it a hostname
+      DATABASE_URL: postgres://${POSTGRES_USER:-theatre}:${POSTGRES_PASSWORD:-theatre_pass}@db:5432/${POSTGRES_DB:-theatre}?sslmode=disable
+      PORT: "8080"
+    ports:
+      - "8080:8080"   # your PC port : container port
+    depends_on:
+      db:
+        # Start only AFTER the DB passes its healthcheck
+        condition: service_healthy
+
+  # ---- 3. FRONTEND (React) ----
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
+
+volumes:
+  db_data:
