@@ -1,8 +1,10 @@
-// main.go: entry point of the backend.
-// For now it only does 3 things:
+// Entry point of the backend.
+// It does these things:
 //   1. Reads settings from environment variables
 //   2. Connects to PostgreSQL (retrying until the DB is ready)
-//   3. Serves a /health endpoint so we can test everything works
+//   3. Creates the tables and seed data (migrations)
+//   4. Creates the daily show schedule
+//   5. Serves a /health endpoint so we can test everything works
 package main
 
 import (
@@ -12,9 +14,10 @@ import (
 	"net/http"
 	"os"
 	"time"
-
+	_ "time/tzdata" // embeds timezone data, because the tiny Alpine image has none
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"theatre-booking/internal/db"
 )
 
 // getEnv returns the environment variable's value, or a default value if the variable is not set.
@@ -76,7 +79,24 @@ func main() {
 	}
 	defer pool.Close() // close connections when the program exits
 
-	// 3. Set up the router and routes
+	// 3. Create tables and seed data (only runs what hasn't run before)
+	if err := db.Migrate(ctx, pool); err != nil {
+		log.Fatalf("migration failed: %v", err)
+	}
+
+	// 4. Show times like "7:35 am" are LOCAL times, so we need the theatres' timezone
+	tz := getEnv("THEATRE_TZ", "Asia/Kolkata")
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		log.Fatalf("invalid timezone %q: %v", tz, err)
+	}
+
+	// Create the show schedule for the coming days (safe to run on every start)
+	if err := db.EnsureSchedule(ctx, pool, loc); err != nil {
+		log.Fatalf("schedule failed: %v", err)
+	}
+
+	// 5. Set up the router and routes
 	r := chi.NewRouter()
 	r.Use(corsMiddleware)
 
@@ -95,7 +115,7 @@ func main() {
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	})
 
-	// 4. Start the server
+	// 6. Start the server
 	log.Printf("backend listening on port %s", port)
 	log.Fatal(http.ListenAndServe(":"+port, r))
 }

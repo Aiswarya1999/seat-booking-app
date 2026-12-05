@@ -1,5 +1,6 @@
 # docker-compose.yml: starts all 3 parts with ONE command.
-# Every ${VAR:-default} means: use the env variable if set, else the default so the app works with zero setup.
+# Every ${VAR:-default} means: use the env variable if set, else the default.
+# So the app works with zero setup.
 
 services:
 
@@ -27,6 +28,8 @@ services:
       # "db" is the service name above; Docker makes it a hostname
       DATABASE_URL: postgres://${POSTGRES_USER:-theatre}:${POSTGRES_PASSWORD:-theatre_pass}@db:5432/${POSTGRES_DB:-theatre}?sslmode=disable
       PORT: "8080"
+      # Timezone used for show times such as "7:35 am"
+      THEATRE_TZ: ${THEATRE_TZ:-Asia/Kolkata}
     ports:
       - "8080:8080"   # your PC port : container port
     depends_on:
