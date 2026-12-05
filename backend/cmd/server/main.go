@@ -18,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"theatre-booking/internal/db"
+	"theatre-booking/internal/handlers"
 )
 
 // getEnv returns the environment variable's value, or a default value if the variable is not set.
@@ -114,7 +115,13 @@ func main() {
 		}
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	})
-
+	// 5b. The API routes. Every route is under /api.
+	api := &handlers.API{Pool: pool, Loc: loc}
+	r.Route("/api", func(r chi.Router) {
+		r.Get("/theatres", api.ListTheatres)
+		r.Get("/theatres/{id}/shows", api.ListShows)
+		r.Get("/shows/{id}/seats", api.SeatMap)
+	})
 	// 6. Start the server
 	log.Printf("backend listening on port %s", port)
 	log.Fatal(http.ListenAndServe(":"+port, r))
