@@ -6,19 +6,27 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"strconv"
+	"sync"
 	"time"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// API holds what every handler needs: the database pool and the timezone.
+// API holds what every handler needs.
 type API struct {
 	Pool *pgxpool.Pool
 	Loc  *time.Location // theatres' timezone, used to define "a day"
+
+	// Set by main.go: creates any missing shows right now (after an admin adds a theatre or movie)
+	RefreshSchedule func()
+
+	// Admin login tokens (see adminauth.go). mu protects the map.
+	mu     sync.Mutex
+	tokens map[string]time.Time
 }
 
-// GET /api/theatres
+// ---------- GET /api/theatres ----------
 
 type theatreOut struct {
 	ID    int    `json:"id"`
@@ -27,11 +35,12 @@ type theatreOut struct {
 }
 
 func (a *API) ListTheatres(w http.ResponseWriter, r *http.Request) {
-	// LEFT JOIN + count gives the number of seats in each theatre
+	// Only ACTIVE theatres. LEFT JOIN + count gives the number of seats in each.
 	rows, err := a.Pool.Query(r.Context(), `
 		SELECT t.id, t.name, count(s.id)
-		FROM theatres t
-		LEFT JOIN seats s ON s.theatre_id = t.id
+		FROM theatre_master t
+		LEFT JOIN seat_master s ON s.theatre_id = t.id
+		WHERE t.is_active
 		GROUP BY t.id, t.name
 		ORDER BY t.id`)
 	if err != nil {
@@ -52,7 +61,7 @@ func (a *API) ListTheatres(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// GET /api/theatres/{id}/shows?date=YYYY-MM-DD
+// ---------- GET /api/theatres/{id}/shows?date=YYYY-MM-DD ----------
 
 type showSummary struct {
 	ID             int       `json:"id"`
@@ -86,10 +95,11 @@ func (a *API) ListShows(w http.ResponseWriter, r *http.Request) {
 	dayStart := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, a.Loc)
 	dayEnd := dayStart.AddDate(0, 0, 1)
 
-	// 404 if the theatre does not exist (instead of an empty list)
+	// 404 if the theatre does not exist or is switched off (instead of an empty list)
 	var exists bool
 	err := a.Pool.QueryRow(r.Context(),
-		`SELECT EXISTS (SELECT 1 FROM theatres WHERE id = $1)`, theatreID).Scan(&exists)
+		`SELECT EXISTS (SELECT 1 FROM theatre_master WHERE id = $1 AND is_active)`,
+		theatreID).Scan(&exists)
 	if err != nil {
 		serverError(w, err)
 		return
@@ -101,15 +111,17 @@ func (a *API) ListShows(w http.ResponseWriter, r *http.Request) {
 
 	// "started" uses the DATABASE clock (now()), not the client's clock.
 	// The two sub-selects count total seats and currently booked seats.
+	// Shows of an inactive (removed) movie are hidden.
 	rows, err := a.Pool.Query(r.Context(), `
 		SELECT sh.id, m.title, m.duration_minutes, sh.starts_at, sh.ends_at,
 		       sh.starts_at <= now() AS started,
-		       (SELECT count(*) FROM seats se WHERE se.theatre_id = sh.theatre_id),
+		       (SELECT count(*) FROM seat_master se WHERE se.theatre_id = sh.theatre_id),
 		       (SELECT count(*) FROM booking_seats bs
 		         WHERE bs.show_id = sh.id AND bs.active)
 		FROM shows sh
-		JOIN movies m ON m.id = sh.movie_id
+		JOIN movie_master m ON m.id = sh.movie_id
 		WHERE sh.theatre_id = $1 AND sh.starts_at >= $2 AND sh.starts_at < $3
+		  AND m.is_active
 		ORDER BY sh.starts_at`,
 		theatreID, dayStart, dayEnd)
 	if err != nil {
@@ -135,7 +147,7 @@ func (a *API) ListShows(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// GET /api/shows/{id}/seats
+// ---------- GET /api/shows/{id}/seats ----------
 
 type showDetail struct {
 	ID       int       `json:"id"`
@@ -148,7 +160,7 @@ type showDetail struct {
 
 type seatOut struct {
 	ID      int    `json:"id"`
-	Label   string `json:"label"`   // e.g. "A5"
+	Label   string `json:"label"`   // the seat name from seat_master, e.g. "A5"
 	Row     string `json:"row"`     // e.g. "A"
 	Number  int    `json:"number"`  // e.g. 5
 	Col     int    `json:"col"`     // visual column (gaps = aisles)
@@ -169,14 +181,15 @@ func (a *API) SeatMap(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 1. The show itself. pgx.ErrNoRows means "no such show" -> 404.
+	// (No is_active filter here: people who already booked must still see their show.)
 	var show showDetail
 	var theatreID int
 	err := a.Pool.QueryRow(r.Context(), `
 		SELECT sh.id, sh.theatre_id, t.name, m.title, sh.starts_at, sh.ends_at,
 		       sh.starts_at <= now()
 		FROM shows sh
-		JOIN theatres t ON t.id = sh.theatre_id
-		JOIN movies   m ON m.id = sh.movie_id
+		JOIN theatre_master t ON t.id = sh.theatre_id
+		JOIN movie_master   m ON m.id = sh.movie_id
 		WHERE sh.id = $1`, showID).
 		Scan(&show.ID, &theatreID, &show.Theatre, &show.Movie,
 			&show.StartsAt, &show.EndsAt, &show.Started)
@@ -191,12 +204,12 @@ func (a *API) SeatMap(w http.ResponseWriter, r *http.Request) {
 	show.StartsAt = show.StartsAt.In(a.Loc)
 	show.EndsAt = show.EndsAt.In(a.Loc)
 
-	// 2. Every seat of the theatre. LEFT JOIN finds an ACTIVE booking for this
-	//    show: if one exists the seat is booked, otherwise it is free.
+	// 2. Every seat of the theatre, with its name taken from seat_master.
+	//    LEFT JOIN finds an ACTIVE booking for this show: if one exists the seat is booked.
 	rows, err := a.Pool.Query(r.Context(), `
-		SELECT s.id, s.row_label, s.seat_number, s.grid_col, s.section,
+		SELECT s.id, s.seat_name, s.row_label, s.seat_number, s.grid_col, s.section,
 		       (bs.id IS NOT NULL) AS booked
-		FROM seats s
+		FROM seat_master s
 		LEFT JOIN booking_seats bs
 		       ON bs.seat_id = s.id AND bs.show_id = $1 AND bs.active
 		WHERE s.theatre_id = $2
@@ -210,11 +223,10 @@ func (a *API) SeatMap(w http.ResponseWriter, r *http.Request) {
 	seats := []seatOut{}
 	for rows.Next() {
 		var s seatOut
-		if err := rows.Scan(&s.ID, &s.Row, &s.Number, &s.Col, &s.Section, &s.Booked); err != nil {
+		if err := rows.Scan(&s.ID, &s.Label, &s.Row, &s.Number, &s.Col, &s.Section, &s.Booked); err != nil {
 			serverError(w, err)
 			return
 		}
-		s.Label = s.Row + strconv.Itoa(s.Number)
 		seats = append(seats, s)
 	}
 	writeJSON(w, http.StatusOK, seatMapOut{Show: show, Seats: seats})

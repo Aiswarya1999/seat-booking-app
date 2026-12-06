@@ -1,152 +1,152 @@
-// Creates the daily show schedule for every theatre.
-// Rules (from the requirements):
-//   - Each theatre starts its first show at a fixed time every day.
-//   - Shows alternate between the two movies (A, B, A, B ...).
-//   - 15 minutes gap between shows.
-//   - No show may end after the theatre's cutoff time.
-// It runs every time the backend starts and is SAFE to repeat: shows that already exist are skipped, so nothing is duplicated.
+// schedule.go: creates the daily show schedule for every ACTIVE theatre.
+//
+// Everything comes from the database:
+//   - admin_master:   how many days ahead to create shows (schedule_days_ahead)
+//   - theatre_master: first show time, cutoff, shows per day, gap, which movie starts
+//   - movie_master:   the active movies and their durations
+//
+// Rules:
+//   - Each theatre starts its first show at first_show_time every day.
+//   - Shows rotate through the active movies (A, B, A, B ... or A, B, C, A ...).
+//   - gap_minutes between shows.
+//   - At most shows_per_day shows per theatre per day.
+//   - No show may end after the theatre's cutoff (a safety limit).
+//
+// It is SAFE to run again and again: shows that already exist are skipped.
 package db
 
 import (
 	"context"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const (
-	gapMinutes     = 15 // break between two shows
-	daysAhead      = 7  // generate shows for today + the next 6 days
-	maxShowsPerDay = 5  // at most 5 shows per theatre per day
-)
-
-// Movie order used for alternating. The numbers are positions in movieOrder.
-const (
-	doomsday  = 0
-	dunePart3 = 1
-)
-
-var movieOrder = []string{"Doomsday", "Dune - Part 3"}
-
-// scheduleRule describes one theatre's daily timetable.
-// All times are "minutes after midnight" of the day the shows START.
-// Cutoffs after midnight keep counting up: 00:35 next day = 24*60 + 35.
-type scheduleRule struct {
-	theatre      string
-	firstMovie   int // doomsday or dunePart3
-	startMinute  int // when the first show starts
-	cutoffMinute int // the last show must END at or before this
-}
-
-var rules = []scheduleRule{
-	{"PVR", doomsday, 7*60 + 35, 24*60 + 35},    // starts 07:35, cutoff 00:35
-	{"Inox", dunePart3, 9 * 60, 26 * 60},        // starts 09:00, cutoff 02:00
-	{"Cinepolis", doomsday, 8 * 60, 24*60 + 30}, // starts 08:00, cutoff 00:30
-}
-
-// movieInfo holds what we need to know about a movie from the database.
-type movieInfo struct {
+type movieRow struct {
 	id      int
 	minutes int
 }
 
-// EnsureSchedule inserts all missing shows for the next daysAhead days.
+// theatreRow holds one theatre's timetable. Times are "minutes after midnight";
+// a cutoff after midnight keeps counting up (00:35 next day = 24*60 + 35).
+type theatreRow struct {
+	id           int
+	name         string
+	startMinute  int
+	cutoffMinute int
+	showsPerDay  int
+	gapMinutes   int
+	movieOffset  int
+}
+
+// EnsureSchedule inserts all missing shows for the coming days.
 // loc is the theatres' timezone, because "7:35 am" means local time.
-func EnsureSchedule(ctx context.Context, pool *pgxpool.Pool, loc *time.Location) error {
-	// 1. Load movies (title -> id and duration)
-	movies := map[string]movieInfo{}
-	mrows, err := pool.Query(ctx, `SELECT id, title, duration_minutes FROM movies`)
-	if err != nil {
-		return fmt.Errorf("load movies: %w", err)
+// It returns how many NEW shows were added.
+func EnsureSchedule(ctx context.Context, pool *pgxpool.Pool, loc *time.Location) (int, error) {
+	// 0. How many days ahead? (a setting in admin_master)
+	var daysAhead int
+	if err := pool.QueryRow(ctx,
+		`SELECT schedule_days_ahead FROM admin_master WHERE id = 1`).Scan(&daysAhead); err != nil {
+		return 0, fmt.Errorf("load settings: %w", err)
 	}
+
+	// 1. Active movies, in a stable order (by id). The rotation uses this order.
+	mrows, err := pool.Query(ctx,
+		`SELECT id, duration_minutes FROM movie_master WHERE is_active ORDER BY id`)
+	if err != nil {
+		return 0, fmt.Errorf("load movies: %w", err)
+	}
+	var movies []movieRow
 	for mrows.Next() {
-		var title string
-		var m movieInfo
-		if err := mrows.Scan(&m.id, &title, &m.minutes); err != nil {
+		var m movieRow
+		if err := mrows.Scan(&m.id, &m.minutes); err != nil {
 			mrows.Close()
-			return err
+			return 0, err
 		}
-		movies[title] = m
+		movies = append(movies, m)
 	}
 	mrows.Close()
 
-	// 2. Load theatres (name -> id)
-	theatres := map[string]int{}
-	trows, err := pool.Query(ctx, `SELECT id, name FROM theatres`)
+	// 2. Active theatres with their timetable.
+	// EXTRACT(EPOCH FROM time) = seconds since midnight, so /60 = minutes since midnight.
+	trows, err := pool.Query(ctx, `
+		SELECT id, name,
+		       (EXTRACT(EPOCH FROM first_show_time) / 60)::int,
+		       (EXTRACT(EPOCH FROM cutoff_time) / 60)::int
+		           + CASE WHEN cutoff_next_day THEN 1440 ELSE 0 END,
+		       shows_per_day, gap_minutes, start_movie_offset
+		FROM theatre_master
+		WHERE is_active
+		ORDER BY id`)
 	if err != nil {
-		return fmt.Errorf("load theatres: %w", err)
+		return 0, fmt.Errorf("load theatres: %w", err)
 	}
+	var theatres []theatreRow
 	for trows.Next() {
-		var id int
-		var name string
-		if err := trows.Scan(&id, &name); err != nil {
+		var t theatreRow
+		if err := trows.Scan(&t.id, &t.name, &t.startMinute, &t.cutoffMinute,
+			&t.showsPerDay, &t.gapMinutes, &t.movieOffset); err != nil {
 			trows.Close()
-			return err
+			return 0, err
 		}
-		theatres[name] = id
+		theatres = append(theatres, t)
 	}
 	trows.Close()
+
+	// Nothing to schedule (no active movies or theatres): that is not an error.
+	if len(movies) == 0 || len(theatres) == 0 {
+		return 0, nil
+	}
 
 	// 3. Insert all shows in ONE transaction (all or nothing)
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback(ctx) // does nothing if we already committed
 
-	// "Midnight today" in the theatre's timezone
+	// "Midnight today" in the theatres' timezone
 	now := time.Now().In(loc)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 
 	created := 0
-	for _, rule := range rules {
-		theatreID, ok := theatres[rule.theatre]
-		if !ok {
-			return fmt.Errorf("theatre %q not found in database", rule.theatre)
-		}
-
+	for _, t := range theatres {
 		for day := 0; day < daysAhead; day++ {
 			dayStart := today.AddDate(0, 0, day)
-			minute := rule.startMinute // the clock for this theatre and day
-			idx := rule.firstMovie     // which movie plays next
+			minute := t.startMinute // the clock for this theatre and day
 
-			// Keep adding shows until the next one would end after the cutoff one would end after the cutoff (whichever comes first)
-			for shown := 0; shown < maxShowsPerDay; shown++ {
-				m, ok := movies[movieOrder[idx]]
-				if !ok {
-					return fmt.Errorf("movie %q not found in database", movieOrder[idx])
-				}
+			for k := 0; k < t.showsPerDay; k++ {
+				// Rotate through the active movies, starting at this theatre's offset
+				m := movies[(t.movieOffset+k)%len(movies)]
 
 				end := minute + m.minutes
-				if end > rule.cutoffMinute {
+				if end > t.cutoffMinute {
 					break // this show would finish too late; stop for the day
 				}
 
 				startsAt := dayStart.Add(time.Duration(minute) * time.Minute)
 				endsAt := dayStart.Add(time.Duration(end) * time.Minute)
 
-				// ON CONFLICT DO NOTHING: if this show already exists, skip it.
+				// ON CONFLICT DO NOTHING (no target): skips a show that already exists AND
+				// one that would overlap another show (for example one an admin added).
 				tag, err := tx.Exec(ctx, `
 					INSERT INTO shows (theatre_id, movie_id, starts_at, ends_at)
 					VALUES ($1, $2, $3, $4)
-					ON CONFLICT (theatre_id, starts_at) DO NOTHING`,
-					theatreID, m.id, startsAt, endsAt)
+					ON CONFLICT DO NOTHING`,
+					t.id, m.id, startsAt, endsAt)
 				if err != nil {
-					return fmt.Errorf("insert show: %w", err)
+					return 0, fmt.Errorf("insert show: %w", err)
 				}
 				created += int(tag.RowsAffected())
 
-				minute = end + gapMinutes         // next show starts after the gap
-				idx = (idx + 1) % len(movieOrder) // alternate: A -> B -> A ...
+				minute = end + t.gapMinutes // next show starts after the gap
 			}
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return err
+		return 0, err
 	}
-	log.Printf("schedule ready (%d new shows added)", created)
-	return nil
+	return created, nil
 }
