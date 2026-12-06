@@ -40,21 +40,7 @@ export const formatDateTime = (iso) =>
 // 158 -> "2h 38m"
 export const formatDuration = (min) => `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, "0")}m`;
 
-// Remember the customer's name and phone in the browser so they don't retype them.
-export function loadContact() {
-  try {
-    return JSON.parse(localStorage.getItem("contact")) || { name: "", phone: "" };
-  } catch {
-    return { name: "", phone: "" };
-  }
-}
-export function saveContact(name, phone) {
-  try {
-    localStorage.setItem("contact", JSON.stringify({ name, phone }));
-  } catch {
-    /* storage can be blocked; not important */
-  }
-}
+
 
 // Turns the flat seat list from the API into sections > rows > seats,
 // plus the list of grid columns that really contain seats.
@@ -113,7 +99,7 @@ export function findBestSeats(sections, anchor, count) {
       // The window is valid only if every seat is free and each is next to the previous one
       let valid = true;
       for (let k = 0; k < count; k++) {
-        if (windowSeats[k].booked) { valid = false; break; }
+        if (windowSeats[k].booked || windowSeats[k].held) { valid = false; break; }
         if (k > 0 && windowSeats[k].col - windowSeats[k - 1].col !== 1) { valid = false; break; }
       }
       if (!valid) continue;
@@ -136,4 +122,10 @@ export function findBestSeats(sections, anchor, count) {
   });
 
   return best;
+}
+
+// 287 -> "4:47" (used by the hold timer)
+export function formatCountdown(totalSeconds) {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }

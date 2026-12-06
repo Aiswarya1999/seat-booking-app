@@ -366,3 +366,93 @@ h1, h2, h3, p { margin: 0; }
 .admin-form .check input { width: 18px; height: 18px; accent-color: var(--accent); }
 .admin-hint { color: var(--muted); font-size: 13px; margin-top: 10px; }
 .admin-wrap .notice { margin: 0 0 22px; }
+
+
+
+/* Checkout + Admin sit together on the right of the header */
+.header-right { justify-self: end; display: flex; align-items: center; gap: 10px; }
+
+.checkout-btn {
+  display: flex; align-items: center; gap: 8px;
+  border: 1.5px solid var(--accent); background: transparent; color: var(--accent);
+  padding: 9px 16px; border-radius: 999px; font-weight: 700; font-size: 14px;
+  transition: .15s;
+}
+.checkout-btn:hover, .checkout-btn.active { background: var(--accent); color: #fff; }
+
+/* Small green badge: how many seats are selected */
+.cart-badge {
+  min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
+  background: var(--free); color: #0e2a14; font-size: 12px; font-weight: 800;
+  display: grid; place-items: center;
+}
+
+/* Seat screen bottom bar: just the seats and one button */
+.bookbar-inner.simple { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+
+/* Checkout page */
+.checkout { max-width: 560px; margin: 0 auto; }
+.checkout-head { text-align: center; }
+.checkout-card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 20px;
+  padding: 26px; margin-bottom: 22px; display: flex; flex-direction: column; gap: 10px;
+}
+.checkout-card h2 { font-size: 22px; }
+.checkout-card .ticket-seats { justify-content: flex-start; margin: 8px 0; }
+.checkout .field { display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+.checkout .notice { margin: 6px 0 4px; }
+.primary.full { width: 100%; margin-top: 12px; padding: 14px 20px; font-size: 16px; }
+
+/* Phones: Checkout and Admin share the first header row */
+@media (max-width: 720px) {
+  .header-right { grid-area: admin; gap: 6px; }
+  .checkout-btn, .admin-btn { padding: 8px 11px; font-size: 13px; }
+  .checkout-card { padding: 20px; }
+}
+
+
+:root { --held: #f0c97a; } /* amber: held in someone else's checkout */
+
+/* Held seats */
+.seat.held { background: var(--held); color: #5a4310; cursor: not-allowed; }
+.dot.held { background: var(--held); }
+
+/* Header: the hold timer next to the cart badge */
+.cart-timer { font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 700; margin-left: 2px; }
+.cart-timer.urgent { color: #f2a6a6; }
+.checkout-btn.active .cart-timer.urgent { color: #ffd5d5; }
+
+/* Notice above the page (for example "your hold ended") */
+.app-notice { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 28px; }
+.link { border: 0; background: none; color: inherit; text-decoration: underline; font-weight: 600; padding: 0; }
+
+/* Banner on the seat map when the checkout belongs to another theatre */
+.block-banner { display: flex; flex-direction: column; gap: 16px; margin-bottom: 28px; }
+.banner-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+
+/* Checkout page: wider, because it lists several shows */
+.checkout { max-width: 700px; }
+
+.hold-bar { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 20px 24px; margin-bottom: 26px; display: flex; flex-direction: column; gap: 12px; }
+.hold-text { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; color: var(--muted); }
+.hold-text strong { font-size: 30px; color: var(--text); font-variant-numeric: tabular-nums; }
+.hold-track { height: 8px; background: var(--line); border-radius: 999px; overflow: hidden; }
+.hold-fill { height: 100%; background: var(--free); transition: width 1s linear; }
+.hold-bar small { color: var(--muted); font-size: 13px; }
+.hold-bar.urgent { border-color: #6b3a44; }
+.hold-bar.urgent .hold-text strong { color: #f2a6a6; }
+.hold-bar.urgent .hold-fill { background: var(--booked); }
+
+.cart-item-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.cart-item-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+
+.cart-footer { display: flex; flex-direction: column; gap: 16px; margin: 4px 0 26px; padding: 0 4px; }
+.total-line { display: flex; justify-content: space-between; align-items: baseline; font-size: 17px; }
+.total-line small { font-weight: 400; }
+.cart-footer-actions { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+
+@media (max-width: 720px) {
+  .hold-bar { padding: 16px 18px; }
+  .hold-text strong { font-size: 26px; }
+  .cart-timer { font-size: 12px; }
+}

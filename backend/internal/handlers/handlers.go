@@ -110,7 +110,7 @@ func (a *API) ListShows(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// "started" uses the DATABASE clock (now()), not the client's clock.
-	// The two sub-selects count total seats and currently booked seats.
+	// Unavailable seats = booked seats + seats currently HELD in someone's checkout.
 	// Shows of an inactive (removed) movie are hidden.
 	rows, err := a.Pool.Query(r.Context(), `
 		SELECT sh.id, m.title, m.duration_minutes, sh.starts_at, sh.ends_at,
@@ -118,6 +118,8 @@ func (a *API) ListShows(w http.ResponseWriter, r *http.Request) {
 		       (SELECT count(*) FROM seat_master se WHERE se.theatre_id = sh.theatre_id),
 		       (SELECT count(*) FROM booking_seats bs
 		         WHERE bs.show_id = sh.id AND bs.active)
+		     + (SELECT count(*) FROM seat_holds h
+		         WHERE h.show_id = sh.id AND h.expires_at > now())
 		FROM shows sh
 		JOIN movie_master m ON m.id = sh.movie_id
 		WHERE sh.theatre_id = $1 AND sh.starts_at >= $2 AND sh.starts_at < $3
@@ -133,13 +135,13 @@ func (a *API) ListShows(w http.ResponseWriter, r *http.Request) {
 	out := []showSummary{}
 	for rows.Next() {
 		var s showSummary
-		var booked int
+		var unavailable int
 		if err := rows.Scan(&s.ID, &s.Movie, &s.DurationMin, &s.StartsAt, &s.EndsAt,
-			&s.Started, &s.TotalSeats, &booked); err != nil {
+			&s.Started, &s.TotalSeats, &unavailable); err != nil {
 			serverError(w, err)
 			return
 		}
-		s.AvailableSeats = s.TotalSeats - booked
+		s.AvailableSeats = s.TotalSeats - unavailable
 		s.StartsAt = s.StartsAt.In(a.Loc) // show times in local time
 		s.EndsAt = s.EndsAt.In(a.Loc)
 		out = append(out, s)
@@ -147,15 +149,16 @@ func (a *API) ListShows(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// ---------- GET /api/shows/{id}/seats ----------
+// ---------- GET /api/shows/{id}/seats?session=ID ----------
 
 type showDetail struct {
-	ID       int       `json:"id"`
-	Theatre  string    `json:"theatre"`
-	Movie    string    `json:"movie"`
-	StartsAt time.Time `json:"startsAt"`
-	EndsAt   time.Time `json:"endsAt"`
-	Started  bool      `json:"started"`
+	ID        int       `json:"id"`
+	TheatreID int       `json:"theatreId"` // lets the browser compare with the checkout's theatre
+	Theatre   string    `json:"theatre"`
+	Movie     string    `json:"movie"`
+	StartsAt  time.Time `json:"startsAt"`
+	EndsAt    time.Time `json:"endsAt"`
+	Started   bool      `json:"started"`
 }
 
 type seatOut struct {
@@ -165,7 +168,9 @@ type seatOut struct {
 	Number  int    `json:"number"`  // e.g. 5
 	Col     int    `json:"col"`     // visual column (gaps = aisles)
 	Section string `json:"section"` // e.g. "Stalls"
-	Booked  bool   `json:"booked"`
+	Booked  bool   `json:"booked"`  // already bought
+	Held    bool   `json:"held"`    // held in ANOTHER customer's checkout (for a few minutes)
+	Mine    bool   `json:"mine"`    // held in THIS customer's own checkout
 }
 
 type seatMapOut struct {
@@ -178,6 +183,12 @@ func (a *API) SeatMap(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_id", "Show id must be a positive number")
 		return
+	}
+
+	// The customer's session id (optional). It lets us tell "held by me" from "held by others".
+	session := r.URL.Query().Get("session")
+	if !sessionRe.MatchString(session) {
+		session = ""
 	}
 
 	// 1. The show itself. pgx.ErrNoRows means "no such show" -> 404.
@@ -201,19 +212,25 @@ func (a *API) SeatMap(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
+	show.TheatreID = theatreID
 	show.StartsAt = show.StartsAt.In(a.Loc)
 	show.EndsAt = show.EndsAt.In(a.Loc)
 
 	// 2. Every seat of the theatre, with its name taken from seat_master.
-	//    LEFT JOIN finds an ACTIVE booking for this show: if one exists the seat is booked.
+	//    - a LEFT JOIN on ACTIVE bookings tells us which seats are booked
+	//    - a LEFT JOIN on UNEXPIRED holds tells us which seats are held (by me or by others)
 	rows, err := a.Pool.Query(r.Context(), `
 		SELECT s.id, s.seat_name, s.row_label, s.seat_number, s.grid_col, s.section,
-		       (bs.id IS NOT NULL) AS booked
+		       (bs.id IS NOT NULL)                           AS booked,
+		       (h.id IS NOT NULL AND h.session_id <> $3::text) AS held,
+		       (h.id IS NOT NULL AND h.session_id =  $3::text) AS mine
 		FROM seat_master s
 		LEFT JOIN booking_seats bs
 		       ON bs.seat_id = s.id AND bs.show_id = $1 AND bs.active
+		LEFT JOIN seat_holds h
+		       ON h.seat_id = s.id AND h.show_id = $1 AND h.expires_at > now()
 		WHERE s.theatre_id = $2
-		ORDER BY s.row_label, s.grid_col`, showID, theatreID)
+		ORDER BY s.row_label, s.grid_col`, showID, theatreID, session)
 	if err != nil {
 		serverError(w, err)
 		return
@@ -223,7 +240,8 @@ func (a *API) SeatMap(w http.ResponseWriter, r *http.Request) {
 	seats := []seatOut{}
 	for rows.Next() {
 		var s seatOut
-		if err := rows.Scan(&s.ID, &s.Label, &s.Row, &s.Number, &s.Col, &s.Section, &s.Booked); err != nil {
+		if err := rows.Scan(&s.ID, &s.Label, &s.Row, &s.Number, &s.Col, &s.Section,
+			&s.Booked, &s.Held, &s.Mine); err != nil {
 			serverError(w, err)
 			return
 		}

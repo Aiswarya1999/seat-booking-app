@@ -55,10 +55,16 @@ export const api = {
   movies: () => request("/movies"),
   theatres: () => request("/theatres"),
   shows: (theatreId, date) => request(`/theatres/${theatreId}/shows?date=${date}`),
-  seatMap: (showId) => request(`/shows/${showId}/seats`),
+  seatMap: (showId, sessionId) => request(`/shows/${showId}/seats?session=${encodeURIComponent(sessionId || "")}`),
   book: (body) => request("/bookings", { method: "POST", body }),
   bookingsByPhone: (phone) => request(`/bookings?phone=${phone}`),
   cancel: (id, phone) => request(`/bookings/${id}/cancel`, { method: "POST", body: { phone } }),
+  
+  // checkout cart with seat holds
+  cart: (sessionId) => request(`/cart?session=${encodeURIComponent(sessionId)}`),
+  setCartShow: (body) => request("/cart/show", { method: "PUT", body }),   // body: { sessionId, showId, seatIds }
+  clearCart: (sessionId) => request(`/cart?session=${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
+  checkoutCart: (body) => request("/cart/checkout", { method: "POST", body }), // body: { sessionId, name, phone }
 
   // admin (all but login need the token)
   adminLogin: (password) => request("/admin/login", { method: "POST", body: { password } }),

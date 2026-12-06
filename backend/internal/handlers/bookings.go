@@ -226,7 +226,23 @@ func (a *API) CreateBooking(w http.ResponseWriter, r *http.Request) {
 			"One or more seats do not exist in this theatre")
 		return
 	}
-
+	// Step 2b: seats that are being held in someone's checkout cannot be booked directly.
+	// (The unique index on booking_seats still guards against double-booking in every case.)
+	heldNames, err := seatNames(ctx, tx, `
+		SELECT se.seat_name
+		FROM seat_holds h
+		JOIN seat_master se ON se.id = h.seat_id
+		WHERE h.show_id = $1 AND h.seat_id = ANY($2) AND h.expires_at > now()
+		ORDER BY se.row_label, se.seat_number`, in.ShowID, in.SeatIDs)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	if len(heldNames) > 0 {
+		writeError(w, http.StatusConflict, "seat_held",
+			"Seat(s) "+strings.Join(heldNames, ", ")+" are being held by another customer for a few minutes. Please pick different seats.")
+		return
+	}
 	// Step 3: create the booking row. The status is the one whose role is BOOKED.
 	var bookingID int
 	err = tx.QueryRow(ctx,

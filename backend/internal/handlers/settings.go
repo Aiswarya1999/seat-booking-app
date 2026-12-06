@@ -21,15 +21,19 @@ type settings struct {
 	MaxSeats         int
 	ShowMaxDaysAhead int
 	PollSeconds      int
+	HoldMinutes      int // how long checkout seats are held
+	MaxCartSeats     int // most seats in one checkout
 }
 
 func loadSettings(ctx context.Context, q rowQuerier) (settings, error) {
 	var s settings
 	err := q.QueryRow(ctx, `
 		SELECT min_seats_per_booking, max_seats_per_booking,
-		       show_max_days_ahead, seat_poll_seconds
+		       show_max_days_ahead, seat_poll_seconds,
+		       hold_minutes, max_cart_seats
 		FROM admin_master WHERE id = 1`).
-		Scan(&s.MinSeats, &s.MaxSeats, &s.ShowMaxDaysAhead, &s.PollSeconds)
+		Scan(&s.MinSeats, &s.MaxSeats, &s.ShowMaxDaysAhead, &s.PollSeconds,
+			&s.HoldMinutes, &s.MaxCartSeats)
 	return s, err
 }
 
@@ -41,8 +45,10 @@ func (a *API) GetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{
-		"minSeats":    s.MinSeats,
-		"maxSeats":    s.MaxSeats,
-		"pollSeconds": s.PollSeconds,
+		"minSeats":     s.MinSeats,
+		"maxSeats":     s.MaxSeats,
+		"pollSeconds":  s.PollSeconds,
+		"holdMinutes":  s.HoldMinutes,
+		"maxCartSeats": s.MaxCartSeats,
 	})
 }

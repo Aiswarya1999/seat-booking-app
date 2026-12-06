@@ -27,7 +27,9 @@ import (
 // How often the backend looks at theatre_master and movie_master for changes
 // and creates any missing shows.
 const scheduleRefresh = time.Minute
-
+// How often expired seat holds are deleted from the table
+// (they are already ignored the moment they expire; this only keeps the table small).
+const holdCleanup = 30 * time.Second
 // getEnv returns the environment variable's value,
 // or a default value if the variable is not set.
 func getEnv(key, fallback string) string {
@@ -134,7 +136,21 @@ func main() {
 			}
 		}
 	}()
-
+	// Release expired seat holds in the background.
+	go func() {
+		ticker := time.NewTicker(holdCleanup)
+		defer ticker.Stop()
+		for range ticker.C {
+			n, err := db.ReleaseExpiredHolds(ctx, pool)
+			if err != nil {
+				log.Printf("hold cleanup failed: %v", err)
+				continue
+			}
+			if n > 0 { // only log when something was released
+				log.Printf("released %d expired seat holds", n)
+			}
+		}
+	}()
 	// 5. Set up the router and routes
 	r := chi.NewRouter()
 	r.Use(corsMiddleware)
@@ -180,6 +196,12 @@ func main() {
 		r.Post("/bookings", api.CreateBooking)
 		r.Get("/bookings", api.ListBookings)
 		r.Post("/bookings/{id}/cancel", api.CancelBooking)
+		
+		// Checkout cart with seat holds (public: a customer is identified by a random session id)
+		r.Get("/cart", api.GetCart)
+		r.Delete("/cart", api.ClearCart)
+		r.Put("/cart/show", api.SetCartShow)
+		r.Post("/cart/checkout", api.CheckoutCart)
 
 		// Admin
 		r.Route("/admin", func(r chi.Router) {
